@@ -11,6 +11,7 @@ const NEWLINE = 0x0a;
 const RUN_MS = 5_000;
 const REATTACH_MS = 1_000;
 const DETACH_MS = 2_000;
+const READY_MS = 3_000;
 const SOCKET_MAX = 103;
 const MIN_TMUX: readonly [number, number] = [3, 7];
 
@@ -87,6 +88,15 @@ async function run(argv: readonly string[]): Promise<{ status: number | null; st
   }
 }
 
+async function within(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([p.catch(() => {}), new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function privateDir(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const st = lstatSync(path);
@@ -109,6 +119,7 @@ export class OwnTmux {
   private vtWhy: string | null = null;
   private closing = false;
   private attaching: Promise<void> | null = null;
+  private resuming: Promise<boolean> | null = null;
   private readonly reattachMs: number;
 
   constructor(
@@ -147,7 +158,12 @@ export class OwnTmux {
       );
   }
 
-  async resume(): Promise<boolean> {
+  resume(): Promise<boolean> {
+    this.resuming ??= this.resumeOnce().finally(() => (this.resuming = null));
+    return this.resuming;
+  }
+
+  private async resumeOnce(): Promise<boolean> {
     if (process.platform === "win32" || !(await this.alive())) return false;
     await this.usable();
     await this.attach();
@@ -194,6 +210,26 @@ export class OwnTmux {
   vt(pane: string): Vt | null {
     const t = this.tracked.get(pane);
     return t && !t.seeding ? t.vt : null;
+  }
+
+  async ready(pane: string, ms = READY_MS): Promise<Vt | null> {
+    const end = Date.now() + ms;
+    const starting = this.attached() ? null : (this.resuming ?? this.attaching);
+    if (starting) await within(starting, ms);
+    if (this.vt(pane) || !this.attached()) return this.vt(pane);
+    if (!this.tracked.has(pane) && !(await this.command(["display-message", "-p", "-t", pane, "#{pane_id}"])).ok) return null;
+    if (this.vt(pane) || !this.attached()) return this.vt(pane);
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        off();
+        resolve(this.vt(pane));
+      };
+      const timer = setTimeout(done, Math.max(0, end - Date.now()));
+      const off = this.on((e) => {
+        if (e.type === "detached" || ((e.type === "pane" || e.type === "gone") && e.pane === pane)) done();
+      });
+    });
   }
 
   command(argv: readonly string[]): Promise<Reply> {
