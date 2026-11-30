@@ -8,28 +8,38 @@ export const PER_MESSAGE: ReadonlySet<string> = new Set(["head", "members", "tru
 
 export const SEAT_COUNTERS: ReadonlySet<string> = new Set(["lastSeen", "messages"])
 
-interface BoardKey {
-  whole: readonly [string, unknown][]
-  seen: unknown
-}
+type Seat = ChannelState["members"] extends ReadonlyMap<string, infer M> ? M : never
 
-function boardKeyOf(state: ChannelState): BoardKey {
-  return {
-    whole: Object.entries(state).filter(([k]) => !PER_MESSAGE.has(k)),
-    seen: [
-      [...state.members.values()].map((m) => Object.entries(m).filter(([k]) => !SEAT_COUNTERS.has(k))),
-      state.openAsks.map((m) => state.placeOf.get(m.seq)),
-      [...state.tasks.values()].map((t) => (t.ask === undefined ? undefined : [state.askHeads.has(t.ask), state.askHeads.get(t.ask)])),
-    ],
+const counted = (seat: Seat): Seat => ({ ...seat, lastSeen: 0, messages: 0 })
+
+export function sameSeats(a: ChannelState["members"], b: ChannelState["members"]): boolean {
+  if (a === b) return true
+  if (a.size !== b.size) return false
+  const others = b.values()
+  for (const seat of a.values()) {
+    const other = others.next().value
+    if (seat !== other && (!other || !same(counted(seat), counted(other)))) return false
   }
+  return true
 }
 
-const sameBoard = (a: BoardKey, b: BoardKey): boolean => a.whole.length === b.whole.length && a.whole.every(([k, v], i) => b.whole[i]![0] === k && Object.is(v, b.whole[i]![1])) && same(a.seen, b.seen)
+function sameBoard(was: ChannelState, now: ChannelState): boolean {
+  const a: Readonly<Record<string, unknown>> = was
+  const b: Readonly<Record<string, unknown>> = now
+  for (const k in b) if (!PER_MESSAGE.has(k) && !Object.is(a[k], b[k])) return false
+  if (!sameSeats(was.members, now.members)) return false
+  for (const m of now.openAsks) if (!same(was.placeOf.get(m.seq), now.placeOf.get(m.seq))) return false
+  for (const t of now.tasks.values()) if (t.ask !== undefined && (was.askHeads.has(t.ask) !== now.askHeads.has(t.ask) || !same(was.askHeads.get(t.ask), now.askHeads.get(t.ask)))) return false
+  return true
+}
 
-export function keptBoard(was: { state: ChannelState; key: BoardKey } | null, state: ChannelState): { state: ChannelState; key: BoardKey } {
+interface KeptBoard {
+  state: ChannelState
+}
+
+export function keptBoard(was: KeptBoard | null, state: ChannelState): KeptBoard {
   if (was?.state === state) return was
-  const key = boardKeyOf(state)
-  return was && sameBoard(key, was.key) ? was : { state, key }
+  return was && sameBoard(was.state, state) ? was : { state }
 }
 
 export function useBoard(state: ChannelState): ChannelState {

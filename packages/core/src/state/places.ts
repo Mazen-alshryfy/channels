@@ -31,18 +31,22 @@ export function threadMembers(state: Pick<ChannelState, "members" | "tasks" | "l
 }
 
 export function summarize(placeOf: Map<number, Place>, tasks: Map<number, Task>, trust: Map<number, Trust>, before: Iterable<[Place, number, number]> = []): Map<string, PlaceSummary> {
-  const out = new Map<string, PlaceSummary>();
+  const found = new Map<number | string, PlaceSummary>();
   const add = (place: Place, count: number, last: number) => {
     const real = place.kind === "task" && !tasks.has(place.task) ? MAIN : place;
-    const key = placeKey(real);
-    const s = out.get(key);
+    const key = real.kind === "task" ? real.task : placeKey(real);
+    const s = found.get(key);
     if (s) {
       s.count += count;
       s.last = Math.max(s.last, last);
-    } else out.set(key, { place: real, last, count, ...(real.kind === "task" && tasks.get(real.task)?.state === "done" ? { done: true } : {}) });
+    } else found.set(key, { place: real, last, count, ...(real.kind === "task" && tasks.get(real.task)?.state === "done" ? { done: true } : {}) });
   };
   for (const [place, count, last] of before) add(place, count, last);
-  for (const [seq, place] of placeOf) if (!ignored(trust.get(seq))) add(place, 1, seq);
+  placeOf.forEach((place, seq) => {
+    if (!ignored(trust.get(seq))) add(place, 1, seq);
+  });
+  const out = new Map<string, PlaceSummary>();
+  for (const s of found.values()) out.set(placeKey(s.place), s);
   return out;
 }
 
