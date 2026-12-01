@@ -6,7 +6,7 @@ import { pinned } from "@kiwi/core/pin.ts"
 import { describeScopes, SCOPES, wireScopes, type Scope } from "@kiwi/core/scopes.ts"
 import { secrets } from "@kiwi/secrets/secrets.ts"
 import { t } from "~/i18n/i18n"
-import { Plain, plainly } from "~/kit/failed"
+import { failedToast, Plain, plainly } from "~/kit/failed"
 import { announce } from "~/kit/toasts"
 import { newMemberPowers, newMemberScopes } from "~/live/defaults"
 import { attempt, event, memberOf, need, owner, personalities, say, setup } from "~/live/run"
@@ -99,18 +99,30 @@ export async function setStandby(code: string, name: string, on: boolean): Promi
   await event(run, body, ev)
 }
 
+const tagOf = (err: unknown): unknown => (err instanceof Error && "_tag" in err ? err._tag : undefined)
+
+function removeRefused(err: unknown): false {
+  const tag = tagOf(err)
+  if (tag === "KeyNotRenewed") return false
+  if (tag === "NotRemoved") throw new Plain(t("live.manage.remove.unchanged"))
+  if (tag === "StillListed") throw new Plain(t("live.manage.remove.still.listed"))
+  throw err
+}
+
 export async function removeMember(code: string, name: string): Promise<void> {
-  const run = need(code)
-  if (!run.isOwner && !sponsorsAgent(run.state.members, run.me, name)) throw new Error(t("live.manage.remove.owner.only"))
-  const m = memberOf(run, name)
+  const run = plainly(() => need(code))
+  if (!run.isOwner && !sponsorsAgent(run.state.members, run.me, name)) throw new Plain(t("live.manage.remove.owner.only"))
+  const m = plainly(() => memberOf(run, name))
   const held = heldBy(run.state, name)
   const lead = run.state.lead && run.state.lead !== name ? [run.state.lead] : undefined
   if (held.length) await run.send(handBackText(run.state, name, "removed", held), lead ? { to: lead } : {})
-  if (run.isOwner) await run.ch.remove(m.pk)
-  else await event(run, `removed ${name}`, { op: "member.gone", member: m.name, pk: m.pk })
+  const renewed = run.isOwner ? await run.ch.remove(m.pk).then(() => true, removeRefused) : await event(run, `removed ${name}`, { op: "member.gone", member: m.name, pk: m.pk }).then(() => true)
   await run.refreshRoster()
-  announce(t("live.manage.removed", { name: m.display || name }))
+  if (renewed) announce(t("live.manage.removed", { name: m.display || name }))
+  else announce(t("live.manage.removed.key.later", { name: m.display || name }), "error")
 }
+
+export const removeMemberSaying = (code: string, name: string): Promise<void> => removeMember(code, name).catch((err: unknown) => failedToast(t("live.actions.remove.member.failed", { name }), err))
 
 export async function setAgentColor(code: string, name: string, color: Color | null): Promise<void> {
   const { run } = agentManager(code, name)
