@@ -31,6 +31,10 @@ export function identityDir(roomId: string): string {
   return join(home(), "identities", safe(roomId));
 }
 
+export function hasIdentity(name: string, roomId: string): boolean {
+  return existsSync(join(identityDir(roomId), `${safe(name)}.json`)) || existsSync(join(home(), "identities", `${safe(name)}.json`));
+}
+
 export function forgetIdentity(name: string, roomId: string): void {
   rmSync(join(identityDir(roomId), `${safe(name)}.json`), { force: true });
 }
@@ -48,6 +52,23 @@ export function identitiesIn(roomId: string): string[] {
       }
     })
     .filter((n): n is string => !!n);
+}
+
+export function identitiesNear(roomId: string): string[] {
+  const shared = join(home(), "identities");
+  const legacy = existsSync(shared)
+    ? readdirSync(shared, { withFileTypes: true })
+        .filter((f) => f.isFile() && f.name.endsWith(".json"))
+        .map((f) => {
+          try {
+            return (JSON.parse(readFileSync(join(shared, f.name), "utf8")) as Identity).name;
+          } catch {
+            return null;
+          }
+        })
+        .filter((n): n is string => !!n)
+    : [];
+  return [...new Set([...identitiesIn(roomId), ...legacy])];
 }
 
 export function forgetIdentities(roomId: string): void {

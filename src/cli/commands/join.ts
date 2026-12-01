@@ -13,7 +13,7 @@ import { heldText, seatHeldAway } from "../../hold.ts";
 import { decodeJoinCode, type ChannelAccess } from "@kiwi/core/crypto.ts";
 import { freeAgentName, handleFor, inlineText, type Member } from "@kiwi/core/membership.ts";
 import { freeHandle } from "@kiwi/core/handles.ts";
-import { baseName, seatsNear, tooBroad } from "../../seats.ts";
+import { baseName, provenSeat, seatsNear, shellKey, tooBroad } from "../../seats.ts";
 import { asOption, channelOption } from "@kiwi/core/wake.ts";
 import { cardLine, charterLines, holdLine, leadLine, parseDuration } from "@kiwi/core/format.ts";
 import { canPost, SCOPES } from "@kiwi/core/scopes.ts";
@@ -113,6 +113,8 @@ const tokenRead = Effect.fn("kiwi.tokenRead")(function* (given: string, max: num
 
 const outForGood = (err: unknown) => err instanceof RelayError && (err.tag === "Removed" || err.tag === "Denied" || (!err.tagged && err.status === 403 && /removed|denied/.test(err.message)));
 
+export const newHandle = (local: readonly string[], waiting: readonly { name: string }[], pick?: (n: number) => number): string => freeHandle([...local.map((name) => ({ name })), ...waiting], pick);
+
 export const joinCommands: Record<string, Command> = {
   join: () =>
     Effect.gen(function* () {
@@ -143,42 +145,67 @@ export const joinCommands: Record<string, Command> = {
         const seats = seatedElsewhere.map((b) => `${b.as} in ${b.alias}`).join(" and ");
         return yield* die(`not joined: this session is already ${seats} from this folder, and joining would make it an agent in another channel too. To be both on purpose: kiwi join ${code} --also`);
       }
-      const local = yield* keys.identitiesIn(roomId);
+      const local = yield* keys.identitiesNear(roomId);
       const explicit = opt.as ?? process.env.KIWI_AS;
       const picked = explicit ?? invitedAs;
       const aliasHere = Object.entries(channels).find(([, c]) => c.roomId === roomId)?.[0];
       const found = picked || !aliasHere ? null : bindingFor(process.cwd(), { who, alias: aliasHere, claim: false });
-      if (found && !who.harness && local.includes(found.as)) {
-        return yield* die(
-          [
-            `this folder already has ${found.as}'s seat in ${aliasHere}, and kiwi can't tell what runs you, so it can't tell whether you are ${found.as}.`,
-            `If you are ${found.as}: kiwi join ${code} ${asOption(found.as)}`,
-            `If you're another agent: kiwi join ${code} --as NAME, then pass --as NAME (or set KIWI_AS=NAME) on every kiwi command you run from here.`,
-          ].join("\n"),
-          2,
+      const seat = found && found.harness === who.harness && provenSeat(found, who) ? found : null;
+      if (found && !seat && local.includes(found.as))
+        process.stderr.write(
+          `kiwi: not resuming ${found.as}'s seat in ${aliasHere}: nothing shows this is ${found.as} (its session, its process or a launch naming it), so this asks for a new seat. If you are ${found.as}: kiwi join ${code} ${asOption(found.as)}\n`,
         );
-      }
-      const seat = found && found.harness === who.harness ? found : null;
       const auto = !picked && !(seat && local.includes(seat.as));
-      const askingKey = [roomId, process.cwd(), who.harness ?? "", who.session ?? ""].join(" ");
+      const asker = shellKey(who);
+      const askingKey = [roomId, process.cwd(), who.harness ?? "", asker ?? `once:${process.pid}:${startedAt}`].join(" ");
       let name = explicit ? yield* agentName() : (invitedAs ?? (seat && !auto ? seat.as : ""));
       if (!name) {
         yield* keys.update((c) => {
           const now = Date.now();
           const asking = Object.fromEntries(Object.entries(c.asking ?? {}).filter(([, a]) => now - a.at < 7 * 86_400_000));
-          const mine = asking[askingKey]?.as;
+          const mine = asker === null ? undefined : asking[askingKey]?.as;
           const waiting = Object.entries(asking)
             .filter(([k]) => k.startsWith(`${roomId} `) && k !== askingKey)
             .map(([, a]) => ({ name: a.as }));
-          name = mine && local.includes(mine) ? mine : freeHandle([...local.map((n) => ({ name: n })), ...waiting]);
-          c.asking = { ...asking, [askingKey]: { as: name, at: mine && local.includes(mine) ? asking[askingKey]!.at : now } };
+          name = mine && local.includes(mine) ? mine : newHandle(local, waiting);
+          c.asking = asker === null ? asking : { ...asking, [askingKey]: { as: name, at: mine && local.includes(mine) ? asking[askingKey]!.at : now } };
         });
       }
+      const again = asker === null && !explicit ? `run the same command again with ${asOption(name)} added` : "run exactly the same command again";
       const doneAsking = keys.update((c) => {
         if (c.asking) delete c.asking[askingKey];
       });
       if (name === OWNER_NAME) return yield* die(`"${OWNER_NAME}" is reserved for the channel owner; pick an agent name with --as`);
-      const hadKey = local.includes(name);
+      const invitePath = !explicit && name === invitedAs;
+      const ownsPending = invitePath && asker !== null && (yield* keys.config).asking?.[askingKey]?.as === name;
+      const invitedMember = invitePath && (yield* keys.hasIdentity(name, roomId));
+      if (invitedMember && !ownsPending && !seatsNear(process.cwd()).some((b) => b.as === name && channels[b.alias]?.roomId === roomId && provenSeat(b, who)))
+        return yield* die(
+          `the invite names ${name}, who is already a member with a key on this computer, and nothing shows this session is ${name} (its session, its process or a launch naming it), so kiwi won't act as ${name}. If you are ${name}: kiwi join ${code} ${asOption(name)}. Otherwise ask the owner for an invite that names another handle.`,
+          2,
+        );
+      if (invitePath && !invitedMember) {
+        let held = false;
+        yield* keys.update((c) => {
+          const now = Date.now();
+          const asking = Object.fromEntries(Object.entries(c.asking ?? {}).filter(([, a]) => now - a.at < 7 * 86_400_000));
+          held = Object.entries(asking).some(([k, a]) => k.startsWith(`${roomId} `) && k !== askingKey && a.as === name);
+          if (!held) c.asking = { ...asking, [askingKey]: { as: name, at: asking[askingKey]?.at ?? now } };
+        });
+        if (held)
+          return yield* die(
+            `another session on this computer is already asking to join as ${name} with an invite, and two sessions can't share one handle. If that session is gone, run kiwi join ${code} ${asOption(name)} from its folder; otherwise ask the owner for an invite that names another handle.`,
+            2,
+          );
+        if (!ownsPending && (yield* keys.hasIdentity(name, roomId))) {
+          yield* doneAsking;
+          return yield* die(
+            `another session on this computer became ${name} while this join started, so kiwi won't act as ${name}. If you are ${name}: kiwi join ${code} ${asOption(name)}. Otherwise ask the owner for an invite that names another handle.`,
+            2,
+          );
+        }
+      }
+      const hadKey = yield* keys.hasIdentity(name, roomId);
       const nick = inlineText(opt.nick ?? invited?.nick ?? (auto ? baseName(who) : ""), 40);
       if (opt.role !== undefined || opt.about !== undefined) process.stderr.write("kiwi: --role and --about are gone: the owner gives you a personality when they let you in\n");
       const info = { name, ...(nick ? { display: nick } : {}), ...(auto ? { auto: true } : {}) };
@@ -196,6 +223,7 @@ export const joinCommands: Record<string, Command> = {
         );
       }
       const pin = opt.persona === undefined ? undefined : yield* tokenRead(opt.persona, MAX_PIN, (t) => pinFits(t, decodeJoinCode(code)), doneAsking);
+      let created = !(yield* keys.hasIdentity(name, roomId));
       let id = yield* keys.identity(name, roomId);
       const card = mergeCard(detectCard(), undefined, { model });
       const runs = yield* Effect.promise(() => detectRuns(process.env, { ...(opt.harness ? { harness: opt.harness } : {}), model }));
@@ -226,7 +254,7 @@ export const joinCommands: Record<string, Command> = {
 
       const settle = (access: ChannelAccess, how: "approved" | "resumed") =>
         Effect.gen(function* () {
-          if (auto) yield* doneAsking;
+          if (auto || invitePath) yield* doneAsking;
           const me = (yield* new Channel(access, relay, id).fx.members()).find((m) => m.active && !m.unverified && m.pk === id.pk);
           if (me && me.name !== name) yield* renameKey(me.name);
           const title = yield* new Channel(access, relay, id).fx.title().pipe(Effect.catchCause(() => Effect.succeed(null)));
@@ -281,6 +309,10 @@ export const joinCommands: Record<string, Command> = {
       const wait = opt.timeout ?? "30m";
       const deadline = startedAt + parseDuration(wait) * 1000;
       let shown: string | null = null;
+      const forgetOurKey = Effect.gen(function* () {
+        const stillOurs = (yield* keys.identitiesIn(roomId)).includes(name) && (yield* keys.identity(name, roomId)).pk === id.pk;
+        if ((created || ownsPending) && stillOurs) yield* keys.forgetIdentity(name, roomId);
+      });
       const admission = Effect.gen(function* () {
         if (hadKey) {
           const access = yield* Channel.fx.resume(relay, code, id).pipe(
@@ -298,6 +330,7 @@ export const joinCommands: Record<string, Command> = {
             Effect.gen(function* () {
               yield* keys.forgetIdentity(name, roomId);
               id = yield* keys.identity(name, roomId);
+              created = true;
               return yield* Channel.fx.requestJoin(relay, code, id, info, yield* claims());
             }),
           ),
@@ -307,7 +340,7 @@ export const joinCommands: Record<string, Command> = {
           [
             `asked to join as ${name}.`,
             `your request says you run on: ${cardLine(card)}`,
-            `waiting for the owner to open your request… Leave this running until it prints "joined" (up to ${wait}). If your shell stops it first, run the exact same command again (same request; with a short tool timeout, add --timeout 2m and repeat). Never type or guess the code it shows.`,
+            `waiting for the owner to open your request… Leave this running until it prints "joined" (up to ${wait}). If your shell stops it first, ${again} (same request; with a short tool timeout, add --timeout 2m and repeat). Never type or guess the code it shows.`,
             background
               ? `If this command isn't running in the background, stop it and run it again ${background}: it waits for the owner, then keeps listening for you, and that is what wakes you in this session.`
               : null,
@@ -339,11 +372,12 @@ export const joinCommands: Record<string, Command> = {
           }
           if (st.status === "denied") {
             yield* doneAsking;
-            yield* keys.forgetIdentity(name, decodeJoinCode(code).roomId);
+            yield* forgetOurKey;
             return yield* die("the owner denied this request. Don't ask again unless your person tells you to.");
           }
           if (st.status === "refused") {
             yield* doneAsking;
+            yield* forgetOurKey;
             return yield* die(`the owner's side refused this request: ${INVITE_REFUSED[st.reason]}. Ask your person for a fresh invite.`);
           }
           if (st.status === "approved") return { access: st.access, how: "approved" as const };
@@ -355,8 +389,8 @@ export const joinCommands: Record<string, Command> = {
       if (Option.isSome(admitted)) return yield* settle(admitted.value.access, admitted.value.how);
       return yield* die(
         shown
-          ? `still waiting for approval (code ${shown}). This isn't an error: run exactly the same command again to keep waiting (same request, same code).`
-          : "the owner hasn't opened your request yet. This isn't an error: run exactly the same command again to keep waiting (same request).",
+          ? `still waiting for approval (code ${shown}). This isn't an error: ${again} to keep waiting (same request, same code).`
+          : `the owner hasn't opened your request yet. This isn't an error: ${again} to keep waiting (same request).`,
         3,
       );
     }),

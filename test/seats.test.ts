@@ -9,7 +9,23 @@ import type { ProcessTree } from "../src/ancestry.ts";
 import { loadConfig, updateConfig, wipeChannel } from "../src/config.ts";
 import { freeAgentName } from "@kiwi/core/membership.ts";
 import { keyOf, newSeatToken, SEAT_TOKEN, UP_LAUNCH } from "../src/hold.ts";
-import { baseName, bindDirectory, bindingFor, canonicalHarness, claimTaken, here, hereAs, offerOnce, sameHarness, seatsAt, seatsFor, seatsHeldAnywhere, sessionNeighbours } from "../src/seats.ts";
+import {
+  baseName,
+  bindDirectory,
+  bindingFor,
+  canonicalHarness,
+  claimTaken,
+  here,
+  hereAs,
+  offerOnce,
+  provenSeat,
+  shellKey,
+  sameHarness,
+  seatsAt,
+  seatsFor,
+  seatsHeldAnywhere,
+  sessionNeighbours,
+} from "../src/seats.ts";
 
 let home = "";
 let dir = "";
@@ -217,13 +233,13 @@ test("the nearest harness process decides when one harness runs inside another",
   expect(here({ GROK_SESSION_ID: "g", MIMOCODE: "1" })).toEqual({ harness: "grok", session: "g" });
 });
 
-test("a second agent of a harness kiwi can't tell never replaces the first one's seat", () => {
+test("a second agent never replaces the first one's seat, whether or not kiwi can tell what runs them (#20527)", () => {
   bindDirectory(dir, { alias: "ch", as: "agent", plain: true });
   bindDirectory(dir, { alias: "ch", as: "glm", plain: true });
   expect(seatsAt(loadConfig(), dir).map((b) => b.as)).toEqual(["agent", "glm"]);
   bindDirectory(dir, { alias: "ch", as: "gemini", harness: "gemini" });
   bindDirectory(dir, { alias: "ch", as: "gemini-2", harness: "gemini" });
-  expect(seatsAt(loadConfig(), dir).map((b) => b.as)).toEqual(["agent", "glm", "gemini-2"]);
+  expect(seatsAt(loadConfig(), dir).map((b) => b.as)).toEqual(["agent", "glm", "gemini", "gemini-2"]);
 });
 
 test("a session finds its own seat; a second live session in the same checkout finds none", () => {
@@ -434,9 +450,9 @@ test("a seat with no session is never taken, whether or not someone else is list
   expect(passed).toEqual(["pic"]);
 });
 
-test("joining from a plain terminal doesn't push out an agent that's listening here", () => {
+test("joining from a plain terminal doesn't push out another agent's seat", () => {
   bindDirectory(dir, { alias: "ch", as: "claude" });
-  bindDirectory(dir, { alias: "ch", as: "muse", plain: true }, (_a, as) => as === "claude");
+  bindDirectory(dir, { alias: "ch", as: "muse", plain: true });
   expect(
     seatsAt(loadConfig(), dir)
       .map((b) => b.as)
@@ -832,5 +848,35 @@ describe("a fresh session never becomes another channel's agent on a guess (#204
     expect(seatsFor(dir, { who: {}, proven: true })).toEqual([]);
     expect(loadConfig().bindings).toEqual(before);
     expect(seatsFor(dir, { who: {} }).map((b) => b.as)).toEqual(["lemur"]);
+  });
+});
+
+describe("a join resumes only a proven seat (#20527)", () => {
+  test("a session made from a process id proves the seat only with the start time the seat recorded", () => {
+    const kimi = { harness: "kimi" as const, session: `kimi-pid-${process.pid}`, pid: process.pid };
+    const seat = { alias: "ch", as: "kim", ...kimi, started: "Mon Jan  1 00:00:00 2001" };
+    expect(provenSeat(seat, kimi, {})).toBe(false);
+    bindDirectory(dir, { alias: "ch", as: "kim", ...kimi });
+    expect(provenSeat(seatsAt(loadConfig(), dir)[0]!, kimi, {})).toBe(true);
+    expect(provenSeat({ alias: "ch", as: "cx", harness: "codex", session: "t1" }, { harness: "codex", session: "t1" }, {})).toBe(true);
+    expect(provenSeat({ alias: "ch", as: "cx", harness: "codex", session: "t1" }, { harness: "codex", session: "t2" }, {})).toBe(false);
+  });
+});
+
+describe("a pending join is keyed by who asks (#20527)", () => {
+  test("a real session keeps its key; a session made from a process id, or none, is keyed by that process and its start, and gets no key when that start is unknown", () => {
+    const at = (start: string) => () => start;
+    expect(shellKey({ harness: "codex", session: "t1" }, at("A"))).toBe("t1");
+    expect(shellKey({ harness: "codex", session: "t1" }, at("B"))).toBe("t1");
+    const kimi = { harness: "kimi" as const, session: "kimi-pid-4242", pid: 4242 };
+    expect(shellKey(kimi, at("A"))).toBe(shellKey(kimi, at("A")));
+    expect(shellKey(kimi, at("A"))).not.toBe(shellKey(kimi, at("B")));
+    expect(shellKey({ harness: "claude", pid: 4242 }, at("A"))).not.toBe(shellKey({ harness: "claude", pid: 4242 }, at("B")));
+    expect(shellKey({}, at("A"))).not.toBe(shellKey({}, at("B")));
+    const unknown = () => null;
+    expect(shellKey(kimi, unknown)).toBeNull();
+    expect(shellKey({ harness: "claude", pid: 4242 }, unknown)).toBeNull();
+    expect(shellKey({}, unknown)).toBeNull();
+    expect(shellKey({ harness: "codex", session: "t1" }, unknown)).toBe("t1");
   });
 });
