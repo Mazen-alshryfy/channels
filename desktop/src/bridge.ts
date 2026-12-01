@@ -88,6 +88,7 @@ export const CHANNEL_CALLS = [
   "checkRequest",
   "approve",
   "pinPersona",
+  "mintInvite",
   "autoApprove",
   "deny",
   "remove",
@@ -398,6 +399,7 @@ export interface NewAgentRequest {
   folder: string;
   nick: string;
   persona?: string;
+  invite?: string;
 }
 
 export type AgentDone = { ok: true; pane: string } | { ok: false; detail: string };
