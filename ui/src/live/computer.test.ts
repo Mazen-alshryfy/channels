@@ -75,6 +75,7 @@ let choices: { seats: { channel: string; handle: string; folder: string; result:
 let sentBack: ((picks: UpPick[]) => UpOutcome[]) | null = null
 let reports: UpReport[] = []
 const asked: string[][] = []
+const launched: [UpPick, string][] = []
 const picker = {
   upChoices: async () => choices,
   bringBackOnly: async (picks: UpPick[]): Promise<UpOutcome[]> => (
@@ -82,6 +83,7 @@ const picker = {
     sentBack ? sentBack(picks) : picks.map((p) => ({ ...p, folder: "/w", result: "restored" as const, why: "it resumed its session" }))
   ),
   upReports: async (ids: string[]) => (asked.push(ids), reports),
+  setLauncher: async (seat: UpPick, words: string) => (launched.push([seat, words]), { ok: true as const, launcher: words, kind: "executable" as const }),
 }
 let bridged = false
 let older = false
@@ -101,6 +103,8 @@ const {
   setContextLine,
   setHooks,
   settleReports,
+  setSeatLauncher,
+  canSetLauncher,
 } = await import("~/live/computer")
 const { backCard } = await import("~/shell/back-card")
 const { backRow } = await import("~/settings/back-row")
@@ -140,6 +144,7 @@ describe("Settings > Agents shows this computer", () => {
       contextLine: false,
       back: null,
       pick: true,
+      launcher: true,
       run: { at: "idle" },
     })
   })
@@ -392,6 +397,27 @@ describe("the Bring them back picker's calls (spec #18549)", () => {
       jest.useRealTimers()
       sentBack = null
     }
+  })
+
+  test("setting a launcher hands kiwi up exactly the seat and the words, and an older app can't (#21470)", async () => {
+    launched.length = 0
+    expect(canSetLauncher()).toBe(true)
+    expect(await setSeatLauncher({ channel: "kiwi", handle: "quill" }, "claude-work")).toEqual({ ok: true, launcher: "claude-work", kind: "executable" })
+    expect(launched).toEqual([[{ channel: "kiwi", handle: "quill" }, "claude-work"]])
+    older = true
+    expect(canSetLauncher()).toBe(false)
+    older = false
+  })
+
+  test("a settled report brings its place and the variables it couldn't restore to the row", () => {
+    const row: UpOutcome = { channel: "kiwi", handle: "win", folder: "/w", result: "waiting", why: "started, no answer yet", report: "9".repeat(16) }
+    expect(settleReports([row], [{ report: "9".repeat(16), result: "restored", why: "it answered", place: "kiwi:3", vars: ["FOO"] }])[0]).toEqual({
+      ...row,
+      result: "restored",
+      why: "it answered",
+      place: "kiwi:3",
+      vars: ["FOO"],
+    })
   })
 
   test("a report only changes a waiting row with its own id", () => {
