@@ -2,6 +2,7 @@ import type { Frozen } from "./types.ts";
 import { sessionPrint } from "../protocol.ts";
 import { taskId } from "./tasks.ts";
 import type { Member, Task } from "./types.ts";
+import { isPerson } from "./people.ts";
 
 type Needs = { kind: "needs"; verdict: number; session: string };
 
@@ -36,6 +37,18 @@ export function addResetRefusal(members: ReadonlyMap<string, Pick<Member, "reset
   const named = review?.trim();
   const mark = named && named !== "*" ? needsReset(members, named) : undefined;
   return named && mark ? `${since(named, mark)}: a new task's review goes to someone else until it rejoins from a new session` : null;
+}
+
+export function noReviewer(members: Frozen<ReadonlyMap<string, Member>>, task: Frozen<Pick<Task, "owner" | "workedBy">>): string | null {
+  const why: string[] = [];
+  for (const m of members.values()) {
+    if (!m.active || isPerson(m) || m.persona?.role !== "reviewer") continue;
+    const mark = needsReset(members, m.name);
+    if (mark) why.push(since(m.name, mark));
+    else if (m.name === task.owner || task.workedBy.includes(m.name)) why.push(`${m.name} has worked on it`);
+    else return null;
+  }
+  return why.length ? `no reviewer can take it: ${why.join(", ")}` : null;
 }
 
 export function markReset(on: boolean, giver: Pick<Member, "reset" | "card">, verdict: number): void {

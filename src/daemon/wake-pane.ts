@@ -72,12 +72,41 @@ const WHY: Record<Exclude<PromptState, "ready">, string> = {
 
 export type Typed = { ok: true } | { ok: false; why: string; retry: boolean };
 
-export async function typeWake(pane: Pane | null, prompt: string, harness?: WakeHarness, stillMs = STILL_MS): Promise<Typed> {
+export interface PasteWait {
+  waitMs: number;
+  pollMs: number;
+}
+
+const PASTE_WAIT: PasteWait = { waitMs: 3_000, pollMs: 100 };
+const PASTED = /\[Pasted text/gi;
+
+const count = (text: string, part: string | RegExp): number => (typeof part === "string" ? (part ? text.split(part).length - 1 : 0) : (text.match(part) ?? []).length);
+
+export function pasteShown(before: string, now: string, prompt: string, harness?: WakeHarness): boolean {
+  if (promptState(now, now, harness) === "draft") return true;
+  const was = bottom(before).join("\n");
+  const is = bottom(now).join("\n");
+  const head = (prompt.split("\n")[0] ?? "").trim().slice(0, 30);
+  return count(is, head) > count(was, head) || count(is, PASTED) > count(was, PASTED);
+}
+
+async function pasteLanded(pane: Pane, before: string, prompt: string, harness: WakeHarness | undefined, wait: PasteWait): Promise<void> {
+  const until = Date.now() + wait.waitMs;
+  while (Date.now() < until) {
+    const now = pane.screen();
+    if (now !== null && pasteShown(before, now, prompt, harness)) return;
+    await Bun.sleep(wait.pollMs);
+  }
+}
+
+export async function typeWake(pane: Pane | null, prompt: string, harness?: WakeHarness, stillMs = STILL_MS, paste: PasteWait = PASTE_WAIT): Promise<Typed> {
   if (!pane) return { ok: false, why: WHY.gone, retry: false };
   const before = pane.screen();
   await Bun.sleep(stillMs);
-  const state = promptState(before, pane.screen(), harness);
+  const ready = pane.screen();
+  const state = promptState(before, ready, harness);
   if (state !== "ready") return { ok: false, why: WHY[state], retry: state !== "gone" };
   if (!pane.type(prompt)) return { ok: false, why: "tmux didn't type into its pane", retry: true };
+  if (ready !== null) await pasteLanded(pane, ready, prompt, harness, paste);
   return pane.enter() ? { ok: true } : { ok: false, why: "tmux didn't press Enter in its pane", retry: true };
 }
